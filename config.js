@@ -12,6 +12,13 @@ window.RIDECOM_CONFIG = {
   //   https://YOUR-APP.metered.live/api/v1/turn/credentials?apiKey=XXXXXXXX
   turnCredentialsUrl: "",
 
+  // ---------------------------------------------------------------------------
+  // Spotify music player (optional, needs Spotify Premium)
+  // ---------------------------------------------------------------------------
+  // Paste the Client ID of your Spotify developer app here (see README,
+  // "Music with Spotify"). Leave empty to hide all music features.
+  spotifyClientId: "92779d76794a459c9f4951d83b9e9f9c",
+
   // Or list TURN servers by hand (leave empty if you use the URL above):
   // { urls: "turn:example.com:3478", username: "user", credential: "pass" }
   extraIceServers: [],
