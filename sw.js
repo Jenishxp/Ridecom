@@ -1,13 +1,16 @@
 // Network-first cache: always try for the latest version, but if the signal is
 // weak the app still opens from the copy saved on the phone.
-const CACHE = 'ridecom-v1';
+const CACHE = 'ridecom-v3';
 const ASSETS = [
   './',
   'index.html',
   'style.css',
   'app.js',
+  'music.js',
   'config.js',
   'vendor/peerjs-1.5.5.min.js',
+  'vendor/leaflet-1.9.4.js',
+  'vendor/leaflet-1.9.4.css',
   'manifest.webmanifest',
   'icons/icon.svg',
   'icons/icon-192.png',

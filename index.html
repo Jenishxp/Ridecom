@@ -13,6 +13,7 @@
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="icon" href="icons/icon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+  <link rel="stylesheet" href="vendor/leaflet-1.9.4.css">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -33,11 +34,19 @@
       <p id="joinError" class="error" role="alert" hidden></p>
     </form>
 
+    <section id="spotifyJoinCard" class="card" hidden>
+      <h2 class="card-title">🎵 Music (Spotify)</h2>
+      <p id="spJoinText" class="hint sp-note"></p>
+      <button id="spConnectBtn" class="btn btn-secondary btn-wide" type="button">Connect Spotify</button>
+      <button id="spDisconnectBtn" class="btn btn-ghost" type="button" hidden>Disconnect Spotify</button>
+      <p id="spRedirectWrap" class="hint">Redirect URI for the Spotify dashboard:<br><code id="spRedirect"></code></p>
+    </section>
+
     <section class="card tips">
       <h2>Before you ride</h2>
       <ul>
         <li>Connect your earphones first, then tap <strong>Join ride</strong>.</li>
-        <li>Allow microphone access when asked.</li>
+        <li>Allow microphone and location access when asked.</li>
         <li>Add this page to your home screen so it opens like an app.</li>
         <li>Keep the volume low enough to hear traffic.</li>
       </ul>
@@ -46,6 +55,15 @@
 
   <!-- ============ CALL SCREEN ============ -->
   <main id="callScreen" class="screen" hidden>
+    <!-- Alert received from friend (tap to dismiss) -->
+    <button id="alertBanner" class="alert-banner" type="button" hidden>
+      <span id="bannerIcon" class="banner-icon" aria-hidden="true"></span>
+      <span class="banner-body">
+        <span id="bannerText" class="banner-text"></span>
+        <span id="bannerSub" class="banner-sub"></span>
+      </span>
+    </button>
+
     <div class="topbar">
       <span class="room-label">Room <strong id="roomLabel"></strong></span>
       <span id="netBadge" class="badge">Online</span>
@@ -75,6 +93,62 @@
       <span id="muteText">Mic ON — tap to mute</span>
     </button>
 
+    <section class="alerts-wrap" aria-label="Quick alerts">
+      <div id="alertGrid" class="alert-grid"></div>
+      <p id="alertNote" class="small-note alert-note" aria-live="polite"></p>
+    </section>
+
+    <section id="locCard" class="card loc-card">
+      <div class="loc-head">
+        <span class="loc-title">Friend's location</span>
+        <label class="share-toggle"><input id="shareLoc" type="checkbox" checked> Share mine</label>
+      </div>
+      <div id="locMain" class="loc-main">Waiting for location…</div>
+      <div id="locSub" class="loc-sub"></div>
+      <div class="loc-actions">
+        <button id="mapBtn" class="btn btn-secondary" type="button">🗺️ Map</button>
+        <a id="navBtn" class="btn btn-secondary" href="#" target="_blank" rel="noopener" aria-disabled="true">🧭 Navigate to friend</a>
+      </div>
+    </section>
+
+    <section id="musicCard" class="card music-card" hidden>
+      <div class="loc-head">
+        <span class="loc-title">🎵 Music</span>
+        <span id="musicStatus" class="small-note"></span>
+      </div>
+      <div id="musicConnect" hidden>
+        <p class="hint">Connect Spotify on the start screen first.</p>
+        <button id="musicConnectBtn" class="btn btn-secondary btn-wide" type="button">Connect Spotify</button>
+      </div>
+      <div id="musicStart" hidden>
+        <button id="musicStartBtn" class="btn btn-secondary btn-wide" type="button">▶ Start Spotify player</button>
+      </div>
+      <div id="musicPlayer" hidden>
+        <div class="now-playing">
+          <img id="npArt" alt="" width="56" height="56" hidden>
+          <div class="np-text">
+            <div id="npTitle" class="np-title">Nothing playing</div>
+            <div id="npArtist" class="np-artist"></div>
+          </div>
+        </div>
+        <div class="music-controls">
+          <button id="mPrev" class="btn btn-secondary" type="button" aria-label="Previous song">⏮</button>
+          <button id="mPlay" class="btn btn-secondary" type="button" aria-label="Play">▶</button>
+          <button id="mNext" class="btn btn-secondary" type="button" aria-label="Next song">⏭</button>
+          <button id="mShuffle" class="btn btn-secondary" type="button" aria-label="Shuffle">🔀</button>
+        </div>
+        <div class="music-source">
+          <select id="mSource" aria-label="What to play">
+            <option value="">Continue my Spotify</option>
+          </select>
+          <button id="mGo" class="btn btn-secondary" type="button">Play</button>
+        </div>
+        <label class="music-vol">Volume <input id="mVol" type="range" min="0" max="100" value="60"></label>
+        <label class="share-toggle"><input id="mDuck" type="checkbox" checked> Lower music when friend talks</label>
+      </div>
+      <p id="musicError" class="error" role="alert" hidden></p>
+    </section>
+
     <div class="row">
       <span id="wakeBadge" class="small-note"></span>
       <button id="leaveBtn" class="btn btn-ghost">Leave</button>
@@ -88,6 +162,7 @@
         <dt>Delay (RTT)</dt><dd id="statRtt">–</dd>
         <dt>Data in / out</dt><dd id="statData">–</dd>
         <dt>Reconnects</dt><dd id="statReconnects">0</dd>
+        <dt>My GPS</dt><dd id="statGps">–</dd>
       </dl>
       <div class="log-head">
         <span>Event log</span>
@@ -97,10 +172,23 @@
     </details>
   </main>
 
+  <!-- ============ MAP (full screen) ============ -->
+  <div id="mapSheet" class="map-sheet" hidden>
+    <div class="map-bar">
+      <button id="mapClose" class="btn btn-small" type="button">✕ Close</button>
+      <span id="mapInfo" class="map-info"></span>
+      <button id="mapFit" class="btn btn-small" type="button">Show both</button>
+    </div>
+    <div id="map" class="map"></div>
+    <div class="map-legend"><span class="dot dot-me"></span> You <span class="dot dot-friend"></span> Friend</div>
+  </div>
+
   <audio id="remoteAudio" autoplay playsinline></audio>
 
   <script src="config.js"></script>
   <script src="vendor/peerjs-1.5.5.min.js"></script>
+  <script src="vendor/leaflet-1.9.4.js"></script>
   <script src="app.js"></script>
+  <script src="music.js"></script>
 </body>
 </html>

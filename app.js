@@ -40,6 +40,9 @@
     'remoteMeter', 'localMeter', 'enableSoundBtn', 'muteBtn', 'muteIcon', 'muteText',
     'wakeBadge', 'leaveBtn', 'details', 'statRole', 'statRoute', 'statRtt', 'statData',
     'statReconnects', 'copyLogBtn', 'logBox', 'remoteAudio',
+    'alertBanner', 'bannerIcon', 'bannerText', 'bannerSub', 'alertGrid', 'alertNote',
+    'shareLoc', 'locMain', 'locSub', 'mapBtn', 'navBtn', 'statGps',
+    'mapSheet', 'mapClose', 'mapInfo', 'mapFit', 'map',
   ].forEach((id) => { ui[id] = $(id); });
 
   // ---- Storage (may be unavailable in private mode) -------------------------
@@ -85,8 +88,18 @@
     energy: null,
     tickTimer: null,
     meterTimer: null,
+    link: null,           // data channel for alerts + location
+    linkWarned: false,
+    lastSpoken: '',
   };
   window.__ridecom = S; // handy for debugging from the browser console
+
+  // Small bridge for music.js (kept separate so music problems can't break the intercom).
+  window.RideCom = {
+    log: (msg) => log(msg),
+    isActive: () => S.active,
+    friendPeerConnection: () => (S.callConnected && S.call ? S.call.peerConnection : null),
+  };
 
   // ---- Logging --------------------------------------------------------------
   const logLines = [];
@@ -423,6 +436,8 @@
     S.callStartedAt = Date.now();
     S.iceBadSince = 0;
     S.energy = null;
+    closeLink();
+    openLink(c);
 
     c.on('stream', (remote) => {
       if (c !== S.call) return;
@@ -459,6 +474,7 @@
     S.call = null;
     S.callConnected = false;
     S.iceBadSince = 0;
+    closeLink();
     setMeter(ui.remoteMeter, 0);
     if (wasConnected) {
       // Redial almost immediately after losing a live call.
@@ -667,6 +683,561 @@
     set('play', () => { log('Earphone button → unmute'); setMuted(false); playRemote(null); });
   }
 
+  // ---- Message link (alerts + location) -------------------------------------
+  // A small data channel inside the same connection as the voice call, so it
+  // drops and reconnects together with the voice. Both phones create it with
+  // the same fixed id ("negotiated"), so no extra setup messages are needed.
+  const LINK_CHANNEL_ID = 101;
+  const OUTBOX_MAX_AGE_MS = 2 * 60 * 1000; // undelivered alerts expire after 2 min
+  const ACK_TIMEOUT_MS = 10000;
+  const outbox = [];                // alerts waiting for the connection to come back
+  const pendingAlerts = new Map();  // id -> { btn, label, sentAt }
+  const seenAlertIds = new Set();
+
+  const linkOpen = () => !!(S.link && S.link.readyState === 'open');
+
+  function openLink(c) {
+    const pc = c.peerConnection;
+    if (!pc) return;
+    let dc;
+    try {
+      dc = pc.createDataChannel('ridecom', { negotiated: true, id: LINK_CHANNEL_ID, ordered: true });
+    } catch (err) {
+      log(`Message link unavailable: ${err.message || err}`);
+      return;
+    }
+    S.link = dc;
+    S.linkWarned = false;
+    dc.onopen = () => {
+      if (S.link !== dc) return;
+      log('Message link ready (alerts + location)');
+      if (ui.alertNote.textContent.startsWith('Alerts unavailable')) setAlertNote('');
+      flushOutbox();
+      if (LOC.sharing) maybeSendLocation(true);
+      else sendLink({ t: 'loc-off' });
+    };
+    dc.onclose = () => { if (S.link === dc) S.link = null; };
+    dc.onerror = () => { /* closes on its own; the call supervisor handles reconnects */ };
+    dc.onmessage = (e) => onLinkMessage(e.data);
+  }
+
+  function closeLink() {
+    const dc = S.link;
+    S.link = null;
+    if (dc) { try { dc.close(); } catch (_) { /* ignore */ } }
+  }
+
+  function sendLink(msg) {
+    if (!linkOpen()) return false;
+    try {
+      S.link.send(JSON.stringify(msg));
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function onLinkMessage(raw) {
+    let msg;
+    try { msg = JSON.parse(raw); } catch (_) { return; }
+    if (!msg || typeof msg !== 'object') return;
+    switch (msg.t) {
+      case 'loc': onFriendLocation(msg); break;
+      case 'loc-off': onFriendStoppedSharing(); break;
+      case 'alert': onAlertReceived(msg); break;
+      case 'ack': onAlertAck(msg.id); break;
+      default: break; // message from a newer app version: ignore
+    }
+  }
+
+  function checkLink(now) {
+    // Voice works but messages don't: almost always an old app version on the other phone.
+    if (S.callConnected && !linkOpen() && !S.linkWarned && now - S.connectedSince > 12000) {
+      S.linkWarned = true;
+      log('Alerts/location are not reaching your friend. Make sure both phones run the latest app (close and reopen it).');
+      setAlertNote('Alerts unavailable: reopen the app on both phones to update it');
+    }
+  }
+
+  // ---- Location -------------------------------------------------------------
+  const LOC_MIN_INTERVAL_MS = 3000;   // never send more often than this
+  const LOC_KEEPALIVE_MS = 20000;     // resend at least this often, even when standing still
+  const LOC_MIN_MOVE_M = 15;
+  const LOC_STALE_MS = 2 * 60 * 1000;
+
+  const LOC = {
+    watchId: null,
+    mine: null,          // { lat, lon, acc, spd, hdg, ts }
+    friend: null,        // { lat, lon, acc, spd, hdg, at }
+    friendOff: false,
+    sharing: store.get('ridecom.shareLoc') !== 'off',
+    lastSentAt: 0,
+    lastSentPos: null,
+    error: '',
+    blocked: false,
+  };
+  const friendLocKey = () => `ridecom.friendLoc.${S.room}`;
+
+  const toRad = (d) => (d * Math.PI) / 180;
+  function distanceM(a, b) {
+    const dLat = toRad(b.lat - a.lat);
+    const dLon = toRad(b.lon - a.lon);
+    const h = Math.sin(dLat / 2) ** 2
+      + Math.cos(toRad(a.lat)) * Math.cos(toRad(b.lat)) * Math.sin(dLon / 2) ** 2;
+    return 2 * 6371000 * Math.asin(Math.min(1, Math.sqrt(h)));
+  }
+  function bearingDeg(a, b) {
+    const y = Math.sin(toRad(b.lon - a.lon)) * Math.cos(toRad(b.lat));
+    const x = Math.cos(toRad(a.lat)) * Math.sin(toRad(b.lat))
+      - Math.sin(toRad(a.lat)) * Math.cos(toRad(b.lat)) * Math.cos(toRad(b.lon - a.lon));
+    return ((Math.atan2(y, x) * 180) / Math.PI + 360) % 360;
+  }
+  const COMPASS = ['north', 'north-east', 'east', 'south-east', 'south', 'south-west', 'west', 'north-west'];
+  const compass = (deg) => COMPASS[Math.round(deg / 45) % 8];
+
+  function fmtDistance(m) {
+    if (m < 1000) return `${Math.max(10, Math.round(m / 10) * 10)} m`;
+    return `${(m / 1000).toFixed(m < 10000 ? 1 : 0)} km`;
+  }
+  function fmtAge(ms) {
+    const s = Math.max(0, Math.round(ms / 1000));
+    if (s < 10) return 'just now';
+    if (s < 60) return `${s} s ago`;
+    const m = Math.round(s / 60);
+    if (m < 60) return `${m} min ago`;
+    return `${Math.floor(m / 60)} h ${m % 60} min ago`;
+  }
+
+  // "1.2 km behind you" while riding; "1.2 km north-east of you" when stopped.
+  function describeFriend(me, friend) {
+    const dist = fmtDistance(distanceM(me, friend));
+    const brg = bearingDeg(me, friend);
+    if (typeof me.hdg === 'number' && (me.spd || 0) > 3) {
+      const diff = ((brg - me.hdg + 540) % 360) - 180;
+      const a = Math.abs(diff);
+      if (a <= 45) return `${dist} ahead of you`;
+      if (a >= 135) return `${dist} behind you`;
+      return `${dist} to your ${diff > 0 ? 'right' : 'left'}`;
+    }
+    return `${dist} ${compass(brg)} of you`;
+  }
+
+  function startLocation() {
+    if (LOC.watchId !== null) return;
+    if (!('geolocation' in navigator)) {
+      LOC.error = 'Location is not available on this phone';
+      return;
+    }
+    LOC.watchId = navigator.geolocation.watchPosition(onMyPosition, onLocationError, {
+      enableHighAccuracy: true,
+      maximumAge: 5000,
+      timeout: 30000,
+    });
+  }
+
+  function stopLocation() {
+    if (LOC.watchId !== null) navigator.geolocation.clearWatch(LOC.watchId);
+    LOC.watchId = null;
+  }
+
+  function onMyPosition(pos) {
+    const c = pos.coords;
+    const first = !LOC.mine;
+    LOC.mine = {
+      lat: c.latitude,
+      lon: c.longitude,
+      acc: Math.round(c.accuracy || 0),
+      spd: typeof c.speed === 'number' && c.speed >= 0 ? c.speed : null,
+      hdg: typeof c.heading === 'number' && !Number.isNaN(c.heading) ? c.heading : null,
+      ts: Date.now(),
+    };
+    LOC.error = '';
+    LOC.blocked = false;
+    if (first) log(`Location found (±${LOC.mine.acc} m)`);
+    maybeSendLocation(false);
+    renderLocation();
+    updateMap();
+  }
+
+  function onLocationError(err) {
+    LOC.blocked = err.code === 1;
+    const msg = LOC.blocked ? 'Your location is blocked. Allow it in phone settings so your friend can see you.'
+      : err.code === 3 ? 'Waiting for GPS…' : 'Your location is unavailable right now';
+    if (msg !== LOC.error) log(`Location: ${err.message || msg}`);
+    LOC.error = msg;
+    renderLocation();
+  }
+
+  function maybeSendLocation(force) {
+    if (!LOC.sharing || !LOC.mine || !linkOpen()) return;
+    const now = Date.now();
+    const since = now - LOC.lastSentAt;
+    if (!force) {
+      if (since < LOC_MIN_INTERVAL_MS) return;
+      const moved = LOC.lastSentPos ? distanceM(LOC.lastSentPos, LOC.mine) : Infinity;
+      if (moved < LOC_MIN_MOVE_M && since < LOC_KEEPALIVE_MS) return;
+    }
+    const m = LOC.mine;
+    const sent = sendLink({
+      t: 'loc',
+      lat: Number(m.lat.toFixed(6)),
+      lon: Number(m.lon.toFixed(6)),
+      acc: m.acc,
+      spd: m.spd,
+      hdg: m.hdg,
+      age: now - m.ts, // how old the GPS fix is (phones' clocks may differ, so no timestamps)
+    });
+    if (sent) {
+      LOC.lastSentAt = now;
+      LOC.lastSentPos = m;
+    }
+  }
+
+  function onFriendLocation(msg) {
+    if (typeof msg.lat !== 'number' || typeof msg.lon !== 'number') return;
+    if (Math.abs(msg.lat) > 90 || Math.abs(msg.lon) > 180) return;
+    const firstTime = !LOC.friend;
+    LOC.friend = {
+      lat: msg.lat,
+      lon: msg.lon,
+      acc: Number(msg.acc) || 0,
+      spd: typeof msg.spd === 'number' ? msg.spd : null,
+      hdg: typeof msg.hdg === 'number' ? msg.hdg : null,
+      at: Date.now() - Math.max(0, Number(msg.age) || 0),
+    };
+    LOC.friendOff = false;
+    if (firstTime) log('Receiving friend’s location');
+    store.set(friendLocKey(), JSON.stringify(LOC.friend));
+    renderLocation();
+    updateMap();
+  }
+
+  function onFriendStoppedSharing() {
+    if (!LOC.friendOff) log('Friend turned off location sharing');
+    LOC.friendOff = true;
+    renderLocation();
+    updateMap();
+  }
+
+  function restoreFriendLocation() {
+    try {
+      const saved = JSON.parse(store.get(friendLocKey()) || 'null');
+      LOC.friend = saved && typeof saved.lat === 'number' ? saved : null;
+    } catch (_) {
+      LOC.friend = null;
+    }
+    LOC.friendOff = false;
+  }
+
+  function renderLocation() {
+    const now = Date.now();
+    const me = LOC.mine;
+    const f = LOC.friendOff ? null : LOC.friend;
+    let main;
+    let sub;
+    let warn = false;
+    if (LOC.friendOff) {
+      main = 'Not shared';
+      sub = 'Your friend turned off location sharing';
+    } else if (!f) {
+      main = 'Waiting for location…';
+      sub = S.callConnected ? 'Your friend’s phone hasn’t sent its location yet' : 'Appears once you’re connected';
+    } else {
+      const age = now - f.at;
+      warn = age > LOC_STALE_MS;
+      main = me ? describeFriend(me, f) : 'Location received';
+      const parts = [`${warn ? 'Last seen' : 'Updated'} ${fmtAge(age)}`];
+      if (!warn && typeof f.spd === 'number') parts.push(`${Math.round(f.spd * 3.6)} km/h`);
+      if (!me) parts.push('waiting for your GPS');
+      sub = parts.join(' · ');
+    }
+    if (LOC.blocked) { sub = LOC.error; warn = true; }
+    if (!LOC.sharing && !LOC.blocked) sub += ' · you are not sharing yours';
+    ui.locMain.textContent = main;
+    ui.locSub.textContent = sub;
+    ui.locSub.classList.toggle('stale', warn);
+
+    ui.navBtn.setAttribute('aria-disabled', String(!f));
+    ui.navBtn.href = f
+      ? `https://www.google.com/maps/dir/?api=1&destination=${f.lat},${f.lon}&travelmode=driving`
+      : '#';
+
+    ui.statGps.textContent = me
+      ? `±${me.acc} m, ${fmtAge(now - me.ts)}${LOC.sharing ? '' : ' (not shared)'}`
+      : (LOC.error || 'waiting…');
+    if (!ui.mapSheet.hidden) renderMapInfo();
+  }
+
+  // ---- Map ------------------------------------------------------------------
+  const MAP = { map: null, me: null, friend: null, line: null, userMoved: false, lastKey: '' };
+
+  function openMap() {
+    if (typeof window.L === 'undefined') {
+      setAlertNote('The map could not load. Check your internet and reopen the app.');
+      return;
+    }
+    ui.mapSheet.hidden = false;
+    if (!MAP.map) {
+      MAP.map = L.map(ui.map, { zoomControl: true });
+      L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+        maxZoom: 19,
+        attribution: '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
+      }).addTo(MAP.map);
+      MAP.map.setView([22.5, 79], 5); // India, until we have a position
+      // Once the rider pans or zooms, stop auto-fitting until "Show both" is tapped.
+      ['touchstart', 'mousedown', 'wheel'].forEach((ev) => {
+        ui.map.addEventListener(ev, () => { MAP.userMoved = true; }, { passive: true });
+      });
+    }
+    MAP.map.invalidateSize();
+    MAP.userMoved = false;
+    MAP.lastKey = '';
+    updateMap();
+  }
+
+  function closeMap() { ui.mapSheet.hidden = true; }
+
+  function placeMarker(marker, p, color, label) {
+    if (!p) {
+      if (marker) marker.remove();
+      return null;
+    }
+    const ll = [p.lat, p.lon];
+    if (marker) {
+      marker.setLatLng(ll);
+      return marker;
+    }
+    return L.circleMarker(ll, { radius: 11, color: '#ffffff', weight: 3, fillColor: color, fillOpacity: 1 })
+      .bindTooltip(label, { permanent: true, direction: 'top', offset: [0, -12] })
+      .addTo(MAP.map);
+  }
+
+  function updateMap() {
+    if (!MAP.map || ui.mapSheet.hidden) return;
+    const me = LOC.mine;
+    const f = LOC.friendOff ? null : LOC.friend;
+    MAP.me = placeMarker(MAP.me, me, '#2f81f7', 'You');
+    MAP.friend = placeMarker(MAP.friend, f, '#f0883e', 'Friend');
+    if (me && f) {
+      const pts = [[me.lat, me.lon], [f.lat, f.lon]];
+      if (MAP.line) MAP.line.setLatLngs(pts);
+      else MAP.line = L.polyline(pts, { color: '#f0883e', weight: 3, dashArray: '6 8' }).addTo(MAP.map);
+    } else if (MAP.line) {
+      MAP.line.remove();
+      MAP.line = null;
+    }
+    const key = [me && me.lat, me && me.lon, f && f.lat, f && f.lon].join(',');
+    if (!MAP.userMoved && key !== MAP.lastKey) fitMap();
+    MAP.lastKey = key;
+    renderMapInfo();
+  }
+
+  function fitMap() {
+    if (!MAP.map) return;
+    const f = LOC.friendOff ? null : LOC.friend;
+    const pts = [LOC.mine, f].filter(Boolean).map((p) => [p.lat, p.lon]);
+    if (pts.length === 2) MAP.map.fitBounds(pts, { padding: [70, 70], maxZoom: 17 });
+    else if (pts.length === 1) MAP.map.setView(pts[0], 15);
+  }
+
+  function renderMapInfo() {
+    const me = LOC.mine;
+    const f = LOC.friendOff ? null : LOC.friend;
+    if (me && f) ui.mapInfo.textContent = `${fmtDistance(distanceM(me, f))} apart · friend ${fmtAge(Date.now() - f.at)}`;
+    else if (f) ui.mapInfo.textContent = `Friend: ${fmtAge(Date.now() - f.at)}`;
+    else ui.mapInfo.textContent = me ? 'Friend’s location not known yet' : 'Waiting for GPS…';
+  }
+
+  // ---- Quick alerts -----------------------------------------------------------
+  // Edit the list here, or override it with `alerts: [...]` in config.js.
+  // The text travels with each alert, so both phones don't need the same list.
+  const DEFAULT_ALERTS = [
+    { key: 'fuel', icon: '⛽', label: 'Fuel', say: 'Fuel stop' },
+    { key: 'break', icon: '☕', label: 'Break', say: 'Need a break' },
+    { key: 'problem', icon: '⚠️', label: 'Problem', say: 'Problem! Please stop', urgent: true },
+    { key: 'slow', icon: '🐢', label: 'Slow down', say: 'Slow down' },
+    { key: 'wait', icon: '✋', label: 'Wait for me', say: 'Wait for me' },
+    { key: 'ok', icon: '👍', label: 'All good', say: 'All good' },
+  ];
+  const ALERTS = (Array.isArray(CFG.alerts) && CFG.alerts.length ? CFG.alerts : DEFAULT_ALERTS).slice(0, 9);
+
+  function setAlertNote(text) {
+    ui.alertNote.textContent = text;
+    clearTimeout(setAlertNote.timer);
+    if (text) setAlertNote.timer = setTimeout(() => { ui.alertNote.textContent = ''; }, 6000);
+  }
+
+  function setBtnState(btn, state) {
+    btn.classList.remove('sending', 'delivered');
+    clearTimeout(btn.stateTimer);
+    if (state) btn.classList.add(state);
+    if (state === 'delivered') btn.stateTimer = setTimeout(() => btn.classList.remove('delivered'), 4000);
+  }
+
+  function renderAlertButtons() {
+    ui.alertGrid.textContent = '';
+    ALERTS.forEach((a) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = `btn alert-btn${a.urgent ? ' urgent' : ''}`;
+      const icon = document.createElement('span');
+      icon.className = 'alert-icon';
+      icon.setAttribute('aria-hidden', 'true');
+      icon.textContent = a.icon || '🔔';
+      const label = document.createElement('span');
+      label.textContent = a.label;
+      b.append(icon, label);
+      b.addEventListener('click', () => sendAlert(a, b));
+      ui.alertGrid.appendChild(b);
+    });
+  }
+
+  function sendAlert(a, btn) {
+    const now = Date.now();
+    if (now - (btn.lastSentAt || 0) < 1500) return; // ignore double taps
+    btn.lastSentAt = now;
+    const msg = {
+      t: 'alert',
+      id: Math.random().toString(36).slice(2, 10),
+      key: a.key,
+      icon: a.icon,
+      label: a.label,
+      say: a.say || a.label,
+      urgent: !!a.urgent,
+      createdAt: now,
+    };
+    vibrate(40);
+    setBtnState(btn, 'sending');
+    if (sendLink(msg)) {
+      pendingAlerts.set(msg.id, { btn, label: a.label, sentAt: now });
+      setAlertNote(`Sending “${a.label}”…`);
+    } else {
+      pendingAlerts.set(msg.id, { btn, label: a.label, sentAt: 0 });
+      outbox.push(msg);
+      setAlertNote(`“${a.label}” will be sent when you reconnect`);
+    }
+    log(`Alert sent: ${a.label}`);
+  }
+
+  function flushOutbox() {
+    const now = Date.now();
+    while (outbox.length) {
+      const m = outbox[0];
+      const p = pendingAlerts.get(m.id);
+      if (now - m.createdAt > OUTBOX_MAX_AGE_MS) {
+        outbox.shift();
+        log(`Alert “${m.label}” expired before it could be delivered`);
+        if (p) { setBtnState(p.btn, ''); pendingAlerts.delete(m.id); }
+        continue;
+      }
+      if (!sendLink({ ...m, age: now - m.createdAt })) break;
+      outbox.shift();
+      if (p) p.sentAt = now;
+    }
+  }
+
+  function checkPendingAlerts(now) {
+    pendingAlerts.forEach((p, id) => {
+      if (p.sentAt && now - p.sentAt > ACK_TIMEOUT_MS) {
+        pendingAlerts.delete(id);
+        setBtnState(p.btn, '');
+        setAlertNote(`No confirmation for “${p.label}”. Maybe say it out loud.`);
+        log(`Alert not confirmed: ${p.label}`);
+      }
+    });
+  }
+
+  function onAlertAck(id) {
+    const p = pendingAlerts.get(id);
+    if (!p) return;
+    pendingAlerts.delete(id);
+    setBtnState(p.btn, 'delivered');
+    setAlertNote(`✓ “${p.label}” delivered`);
+    log(`Alert delivered: ${p.label}`);
+  }
+
+  function onAlertReceived(msg) {
+    sendLink({ t: 'ack', id: msg.id });
+    if (!msg.id || seenAlertIds.has(msg.id)) return; // duplicate after a reconnect
+    seenAlertIds.add(msg.id);
+    const label = String(msg.label || msg.key || 'Alert').slice(0, 40);
+    const icon = String(msg.icon || '🔔').slice(0, 8);
+    const say = String(msg.say || label).slice(0, 80);
+    const urgent = !!msg.urgent;
+    const late = (Number(msg.age) || 0) > 15000 ? `sent ${fmtAge(msg.age)}` : '';
+    const where = LOC.mine && LOC.friend && !LOC.friendOff ? describeFriend(LOC.mine, LOC.friend) : '';
+    log(`Alert from friend: ${label}${late ? ` (${late})` : ''}${document.hidden ? ' [app in background]' : ''}`);
+    showBanner(icon, label, ['From your friend', late, where].filter(Boolean).join(' · '), urgent);
+    vibrate(urgent ? [400, 150, 400, 150, 400] : [150, 80, 150]);
+    announce(`Friend says: ${say}`, urgent);
+  }
+
+  let bannerTimer = null;
+  function showBanner(icon, text, sub, urgent) {
+    ui.bannerIcon.textContent = icon;
+    ui.bannerText.textContent = text;
+    ui.bannerSub.textContent = sub;
+    ui.alertBanner.classList.toggle('urgent', urgent);
+    ui.alertBanner.hidden = false;
+    clearTimeout(bannerTimer);
+    if (!urgent) bannerTimer = setTimeout(hideBanner, 15000); // urgent ones stay until tapped
+  }
+  function hideBanner() { ui.alertBanner.hidden = true; }
+
+  // ---- Spoken alerts ----------------------------------------------------------
+  const speech = { voice: null };
+  const canSpeak = () => 'speechSynthesis' in window && typeof window.SpeechSynthesisUtterance === 'function';
+
+  function pickVoice() {
+    if (!canSpeak()) return;
+    const voices = window.speechSynthesis.getVoices() || [];
+    speech.voice = voices.find((v) => /^en[-_]IN/i.test(v.lang))
+      || voices.find((v) => /^en[-_](GB|US)/i.test(v.lang) && v.localService)
+      || voices.find((v) => /^en/i.test(v.lang))
+      || null;
+  }
+
+  // iPhones only allow speech once it has been started from a tap.
+  function unlockSpeech() {
+    if (!canSpeak()) return;
+    try {
+      const u = new SpeechSynthesisUtterance(' ');
+      u.volume = 0;
+      window.speechSynthesis.speak(u);
+    } catch (_) { /* ignore */ }
+    pickVoice();
+  }
+
+  function speak(text, times) {
+    S.lastSpoken = text;
+    if (!canSpeak()) {
+      log('This phone cannot read alerts aloud');
+      return;
+    }
+    try {
+      const synth = window.speechSynthesis;
+      if (synth.speaking || synth.pending) synth.cancel();
+      if (!speech.voice) pickVoice();
+      for (let i = 0; i < times; i += 1) {
+        const u = new SpeechSynthesisUtterance(text);
+        if (speech.voice) { u.voice = speech.voice; u.lang = speech.voice.lang; } else { u.lang = 'en-IN'; }
+        u.rate = 0.95;
+        if (i === 0) u.onerror = (e) => log(`Could not read alert aloud: ${e.error || 'error'}`);
+        synth.speak(u);
+      }
+      if (synth.paused) synth.resume();
+    } catch (err) {
+      log(`Could not read alert aloud: ${err.message || err}`);
+    }
+  }
+
+  function announce(text, urgent) {
+    if (window.RideMusic) window.RideMusic.duck(urgent ? 8000 : 4500); // lower the music while it speaks
+    if (S.audioCtx && S.audioCtx.state !== 'running') S.audioCtx.resume().catch(() => {});
+    chime(urgent ? [880, 660, 880, 660] : [740, 990]);
+    setTimeout(() => speak(text, urgent ? 2 : 1), urgent ? 900 : 500);
+  }
+
   // ---- Main loop ------------------------------------------------------------
   function tick() {
     if (!S.active) return;
@@ -674,6 +1245,10 @@
     try {
       superviseSignal(now);
       superviseCall(now);
+      maybeSendLocation(false);
+      checkLink(now);
+      checkPendingAlerts(now);
+      renderLocation();
     } catch (err) {
       log(`Unexpected error: ${err.message || err}`);
     }
@@ -705,6 +1280,7 @@
     // Must happen during the tap, before any await.
     try { if (navigator.audioSession) navigator.audioSession.type = 'play-and-record'; } catch (_) { /* Safari only */ }
     primeAudio();
+    unlockSpeech();
 
     try {
       S.localStream = await getMic();
@@ -734,6 +1310,10 @@
     setStatus('wait', 'Connecting…', 'Getting ready');
     log(`Joining room ${room}`);
 
+    restoreFriendLocation();
+    startLocation();
+    renderLocation();
+
     S.iceServers = await loadIceServers();
     setupLocalMeter();
     setMuted(false);
@@ -744,6 +1324,7 @@
     S.tickTimer = setInterval(tick, TICK_MS);
     S.meterTimer = setInterval(updateMeters, METER_MS);
     tick();
+    if (window.RideMusic) window.RideMusic.onJoin();
 
     ui.joinBtn.disabled = false;
     ui.joinBtn.textContent = 'Join ride';
@@ -757,7 +1338,15 @@
     S.call = null;
     S.callConnected = false;
     if (c) { try { c.close(); } catch (_) { /* ignore */ } }
+    closeLink();
     destroyPeer();
+    stopLocation();
+    closeMap();
+    hideBanner();
+    outbox.length = 0;
+    pendingAlerts.forEach((p) => setBtnState(p.btn, ''));
+    pendingAlerts.clear();
+    if (window.RideMusic) window.RideMusic.onLeave();
     if (S.localStream) S.localStream.getTracks().forEach((t) => t.stop());
     S.localStream = null;
     if (S.localSource) { try { S.localSource.disconnect(); } catch (_) { /* ignore */ } }
@@ -797,6 +1386,24 @@
     setTimeout(() => { ui.copyLogBtn.textContent = 'Copy log'; }, 1500);
   });
   ui.details.addEventListener('toggle', () => { if (ui.details.open) updateMeters(); });
+
+  ui.alertBanner.addEventListener('click', hideBanner);
+  ui.mapBtn.addEventListener('click', openMap);
+  ui.mapClose.addEventListener('click', closeMap);
+  ui.mapFit.addEventListener('click', () => { MAP.userMoved = false; fitMap(); });
+  ui.shareLoc.checked = LOC.sharing;
+  ui.shareLoc.addEventListener('change', () => {
+    LOC.sharing = ui.shareLoc.checked;
+    store.set('ridecom.shareLoc', LOC.sharing ? 'on' : 'off');
+    log(LOC.sharing ? 'Sharing my location' : 'Stopped sharing my location');
+    if (LOC.sharing) maybeSendLocation(true);
+    else sendLink({ t: 'loc-off' });
+    renderLocation();
+  });
+  if (canSpeak()) {
+    try { window.speechSynthesis.onvoiceschanged = pickVoice; } catch (_) { /* ignore */ }
+  }
+  renderAlertButtons();
 
   window.addEventListener('online', () => {
     log('Internet back');
