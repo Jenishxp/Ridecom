@@ -1053,8 +1053,8 @@
   // The text travels with each alert, so both phones don't need the same list.
   const DEFAULT_ALERTS = [
     { key: 'fuel', icon: '⛽', label: 'Fuel', say: 'Fuel stop' },
-    { key: 'break', icon: '☕', label: 'Break', say: 'Need a break' },
-    { key: 'problem', icon: '⚠️', label: 'Problem', say: 'Problem! Please stop', urgent: true },
+    { key: 'break', icon: '☕', label: 'Break', say: 'Break time' }, // not just "break": sounds like "brake"
+    { key: 'problem', icon: '⚠️', label: 'Problem', say: 'Problem! Stop', urgent: true },
     { key: 'slow', icon: '🐢', label: 'Slow down', say: 'Slow down' },
     { key: 'wait', icon: '✋', label: 'Wait for me', say: 'Wait for me' },
     { key: 'ok', icon: '👍', label: 'All good', say: 'All good' },
@@ -1169,7 +1169,7 @@
     log(`Alert from friend: ${label}${late ? ` (${late})` : ''}${document.hidden ? ' [app in background]' : ''}`);
     showBanner(icon, label, ['From your friend', late, where].filter(Boolean).join(' · '), urgent);
     vibrate(urgent ? [400, 150, 400, 150, 400] : [150, 80, 150]);
-    announce(`Friend says: ${say}`, urgent);
+    announce(say, urgent);
   }
 
   let bannerTimer = null;
