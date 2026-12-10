@@ -14,7 +14,7 @@ iPhone + AirPods  ⇄  mobile data  ⇄  Android + earphones
 - **Data:** about 10–15 MB per hour each way while connected.
 - **Quick alerts:** one tap sends "Fuel", "Break", "Problem", "Slow down", "Wait
   for me" or "All good". Your friend hears a chime, then a voice reads it out
-  ("Friend says: Fuel stop"), and a banner appears on their screen.
+  ("Fuel stop"), and a banner appears on their screen.
 - **Friend's location:** shows how far away your friend is and in which
   direction ("1.2 km behind you"), with a map and a **Navigate to friend**
   button that opens Google Maps.
@@ -92,7 +92,7 @@ running in the background:
 
 | # | Test | What to look for |
 |---|------|------------------|
-| 8 | Tap **Fuel** on one phone | The other phone chimes, says "Friend says: Fuel stop" and shows a banner. Your button turns green ("delivered"). |
+| 8 | Tap **Fuel** on one phone | The other phone chimes, says "Fuel stop" and shows a banner. Your button turns green ("delivered"). |
 | 9 | **Lock the receiving iPhone**, then send an alert to it | Does the iPhone still chime and speak the alert? |
 | 10 | Tap **Problem** | Red banner that stays until tapped; spoken twice. |
 | 11 | One of you walks/rides ~1 km away | The location card says e.g. "1.0 km north of you" and updates as you move. |
@@ -120,7 +120,7 @@ old your own phone's last location fix is.
     { key: "fuel",   icon: "⛽", label: "Fuel",     say: "Fuel stop" },
     { key: "food",   icon: "🍛", label: "Food",     say: "Let's eat" },
     { key: "photo",  icon: "📸", label: "Photo",    say: "Photo stop" },
-    { key: "help",   icon: "⚠️", label: "Problem",  say: "Problem! Please stop", urgent: true },
+    { key: "help",   icon: "⚠️", label: "Problem",  say: "Problem! Stop", urgent: true },
   ],
   ```
 
